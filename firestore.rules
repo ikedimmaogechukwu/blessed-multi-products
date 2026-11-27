@@ -24,7 +24,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isOwner(userId) {
@@ -43,18 +43,24 @@ service cloud.firestore {
 
     // 1. PRODUCTS
     match /products/{productId} {
-      // Helper to validate product schema
       function isValidProduct(data) {
-        return data.keys().hasAll(['name', 'category', 'price', 'stockQuantity']) 
+        return data.keys().hasAll(['name', 'category', 'price', 'stockQuantity'])
           && data.name is string && data.name.size() > 0 && data.name.size() <= 200
           && data.category is string && data.category.size() > 0 && data.category.size() <= 100
           && data.price is number && data.price >= 0
-          && data.stockQuantity is number && data.stockQuantity >= 0;
+          && data.stockQuantity is number && data.stockQuantity >= 0
+          && (!data.keys().hasAny(['description']) || (data.description is string && data.description.size() <= 5000))
+          && (!data.keys().hasAny(['subcategory']) || (data.subcategory is string && data.subcategory.size() <= 100))
+          && (!data.keys().hasAny(['images']) || (data.images is list && data.images.size() <= 20))
+          && (!data.keys().hasAny(['reviews']) || (data.reviews is list && data.reviews.size() <= 500));
       }
 
       allow read: if true;
       allow create: if isAdmin() && isValidId(productId) && isValidProduct(incoming());
-      allow update: if isAdmin() && isValidProduct(incoming());
+      allow update: if isValidProduct(incoming()) && (
+        isAdmin() ||
+        (isEmailVerified() && incoming().diff(existing()).affectedKeys().hasOnly(['reviews', 'rating']))
+      );
       allow delete: if isAdmin();
     }
 
@@ -65,22 +71,19 @@ service cloud.firestore {
           && data.customerName is string && data.customerName.size() <= 150
           && data.customerPhone is string && data.customerPhone.size() <= 30
           && data.shippingAddress is string && data.shippingAddress.size() <= 500
-          && data.items is list
+          && data.items is list && data.items.size() > 0 && data.items.size() <= 100
           && data.totalAmount is number && data.totalAmount >= 0;
       }
 
-      // Read rules
       allow get: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
 
-      // Write rules - Customers can submit standard secure orders or guests can order
       allow create: if isValidId(orderId) && isValidOrder(incoming()) && (
         !incoming().keys().hasAny(['userId']) ||
         incoming().userId == 'guest' ||
-        incoming().userId == request.auth.uid
+        (isSignedIn() && incoming().userId == request.auth.uid)
       );
 
-      // Only admins can modify order status or update order elements
       allow update: if isAdmin() && isValidOrder(incoming());
       allow delete: if isAdmin();
     }
@@ -93,12 +96,12 @@ service cloud.firestore {
           && data.email is string && data.email.size() <= 150;
       }
 
-      allow read: if isAdmin() || isOwner(userId);
-      allow create: if isOwner(userId) && isValidUser(incoming()) && (
-        !incoming().keys().hasAny(['isAdmin']) || incoming().isAdmin == false
+      allow get: if isAdmin() || isOwner(userId);
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUser(incoming()) && (
+        !incoming().keys().hasAny(['isAdmin']) || incoming().isAdmin == false || isAdmin()
       );
       allow update: if (isOwner(userId) || isAdmin()) && isValidUser(incoming()) && (
-        // Safeguard to prevent normal users from making themselves an admin
         (!incoming().keys().hasAny(['isAdmin']) && !existing().keys().hasAny(['isAdmin'])) ||
         incoming().isAdmin == existing().isAdmin ||
         isAdmin()
@@ -108,13 +111,77 @@ service cloud.firestore {
 
     // 4. WISHLISTS
     match /wishlists/{userId} {
-      allow read, write: if isOwner(userId);
+      function isValidWishlist(data) {
+        return data.keys().hasAll(['userId', 'productIds'])
+          && data.userId == userId
+          && data.productIds is list && data.productIds.size() <= 200;
+      }
+
+      allow get: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidId(userId) && isValidWishlist(incoming());
+      allow delete: if isOwner(userId);
     }
 
     // 5. SETTINGS (Global website configuration)
     match /settings/{docName} {
+      function isValidSettings(data) {
+        return data.keys().hasAll(['whatsappNumber'])
+          && data.whatsappNumber is string && data.whatsappNumber.size() <= 40
+          && (!data.keys().hasAny(['bannerImages']) || (data.bannerImages is list && data.bannerImages.size() <= 20));
+      }
+
       allow read: if true;
-      allow write: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(docName) && isValidSettings(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // 6. COUPONS
+    match /coupons/{couponCode} {
+      function isValidCoupon(data) {
+        return data.keys().hasAll(['code', 'discountType', 'value', 'active'])
+          && data.code is string && data.code.size() > 0 && data.code.size() <= 64
+          && data.discountType in ['percentage', 'fixed']
+          && data.value is number && data.value >= 0
+          && data.active is bool;
+      }
+
+      allow read: if true;
+      allow create: if isAdmin() && isValidId(couponCode) && isValidCoupon(incoming());
+      allow update: if isAdmin() && isValidCoupon(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // 7. TESTIMONIALS
+    match /testimonials/{testimonialId} {
+      function isValidTestimonial(data) {
+        return data.keys().hasAll(['name', 'role', 'content', 'rating'])
+          && data.name is string && data.name.size() > 0 && data.name.size() <= 120
+          && data.role is string && data.role.size() <= 120
+          && data.content is string && data.content.size() > 0 && data.content.size() <= 1000
+          && data.rating is number && data.rating >= 1 && data.rating <= 5;
+      }
+
+      allow read: if true;
+      allow create: if isAdmin() && isValidId(testimonialId) && isValidTestimonial(incoming());
+      allow update: if isAdmin() && isValidTestimonial(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // 8. CONTACTS
+    match /contacts/{contactId} {
+      function isValidContact(data) {
+        return data.keys().hasAll(['name', 'email', 'subject', 'message', 'status'])
+          && data.name is string && data.name.size() > 0 && data.name.size() <= 150
+          && data.email is string && data.email.size() > 0 && data.email.size() <= 150
+          && data.subject is string && data.subject.size() > 0 && data.subject.size() <= 200
+          && data.message is string && data.message.size() > 0 && data.message.size() <= 4000
+          && data.status in ['Unread', 'Read', 'Resolved'];
+      }
+
+      allow get, list: if isAdmin();
+      allow create: if isValidId(contactId) && isValidContact(incoming()) && incoming().status == 'Unread';
+      allow update: if isAdmin() && isValidContact(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin();
     }
   }
 }

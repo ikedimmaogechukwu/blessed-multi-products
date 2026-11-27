@@ -1,9 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import {
   Plus, Edit, Trash2, Sliders, CheckCircle, Clock, Package, DollarSign,
   TrendingUp, Users, Settings, Database, MessageSquare, PlusCircle, Calendar,
-  RefreshCw, Upload, AlertCircle, ShoppingBag, Eye, Tag, Trash, Star, MapPin
+  RefreshCw, Upload, AlertCircle, ShoppingBag, Eye, Tag, Trash, Star, MapPin, Cloud
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Product, StoreSettings, Coupon, Testimonial } from '../types';
@@ -24,8 +24,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
     coupons,
     settings,
     dbMode,
+    setDbMode,
+    effectiveCloudEngine,
+    hasPendingLocalEdits,
     cloudflareStatus,
     checkCloudflareBackend,
+    syncLocalToCloud,
+    loginWithGoogle,
     addProduct,
     editProduct,
     deleteProduct,
@@ -39,6 +44,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
     deleteCoupon,
     updateContactStatus
   } = useApp();
+
+  const [syncingLocal, setSyncingLocal] = useState(false);
 
   // Selected subtab
   const [activeSubTab, setActiveSubTab] = useState<'products' | 'orders' | 'messages' | 'settings'>('products');
@@ -123,6 +130,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
   const [promoST, setPromoST] = useState(settings.promoSubtitle);
   const [bannerImgs, setBannerImgs] = useState<string[]>(settings.bannerImages);
 
+  // Keep settings form synchronized whenever live cloud settings load or update
+  useEffect(() => {
+    setWhatsappNum(settings.whatsappNumber);
+    setWhatsappLnk(settings.whatsappLink);
+    setEmailAddr(settings.emailAddress);
+    setBizAddr(settings.businessAddress);
+    setBizHours(settings.businessHours);
+    setPromoT(settings.promoTitle);
+    setPromoST(settings.promoSubtitle);
+    setBannerImgs(settings.bannerImages);
+  }, [settings]);
+
   // General state feedback
   const [couponFormCode, setCouponFormCode] = useState('');
   const [couponFormVal, setCouponFormVal] = useState(0);
@@ -131,7 +150,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
   const [testFormContent, setTestFormContent] = useState('');
 
   // Validate admin ownership
-  const isAdmin = user?.email === 'ogechukwublessing009@gmail.com' || userProfile?.isAdmin;
+  const isAdmin = user?.email?.toLowerCase() === 'ogechukwublessing009@gmail.com' || userProfile?.isAdmin;
 
   if (!isAdmin) {
     return (
@@ -210,38 +229,42 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
 
     const filteredImages = prodFormImages.filter(img => img.trim());
 
-    if (editingProduct) {
-      const updatedProduct: Product = {
-        ...editingProduct,
-        name: prodFormName,
-        category: prodFormCat,
-        subcategory: prodFormSub,
-        price: Number(prodFormPrice),
-        stockQuantity: Number(prodFormStock),
-        description: prodFormDesc,
-        images: filteredImagesStrArr(filteredImages),
-        brand: prodFormBrand,
-        isFeatured: prodFormFeatured,
-        isBestSeller: prodFormBestseller
-      };
-      await editProduct(updatedProduct);
-    } else {
-      const productPayload = {
-        name: prodFormName,
-        category: prodFormCat,
-        subcategory: prodFormSub,
-        price: Number(prodFormPrice),
-        stockQuantity: Number(prodFormStock),
-        description: prodFormDesc,
-        images: filteredImagesStrArr(filteredImages),
-        brand: prodFormBrand,
-        isFeatured: prodFormFeatured,
-        isBestSeller: prodFormBestseller
-      };
-      await addProduct(productPayload);
+    try {
+      if (editingProduct) {
+        const updatedProduct: Product = {
+          ...editingProduct,
+          name: prodFormName,
+          category: prodFormCat,
+          subcategory: prodFormSub,
+          price: Number(prodFormPrice),
+          stockQuantity: Number(prodFormStock),
+          description: prodFormDesc,
+          images: filteredImagesStrArr(filteredImages),
+          brand: prodFormBrand,
+          isFeatured: prodFormFeatured,
+          isBestSeller: prodFormBestseller
+        };
+        await editProduct(updatedProduct);
+      } else {
+        const productPayload = {
+          name: prodFormName,
+          category: prodFormCat,
+          subcategory: prodFormSub,
+          price: Number(prodFormPrice),
+          stockQuantity: Number(prodFormStock),
+          description: prodFormDesc,
+          images: filteredImagesStrArr(filteredImages),
+          brand: prodFormBrand,
+          isFeatured: prodFormFeatured,
+          isBestSeller: prodFormBestseller
+        };
+        await addProduct(productPayload);
+      }
+      setShowProductForm(false);
+      setEditingProduct(null);
+    } catch (err: any) {
+      alert(`Could not save product to cloud: ${err?.message || 'Please make sure you are signed in with Google (ogechukwublessing009@gmail.com).'}`);
     }
-    setShowProductForm(false);
-    setEditingProduct(null);
   };
 
   const filteredImagesStrArr = (arr: any) => {
@@ -273,6 +296,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
     }
   };
 
+  const handleSyncLocalEdits = async () => {
+    setSyncingLocal(true);
+    try {
+      await syncLocalToCloud();
+    } finally {
+      setSyncingLocal(false);
+    }
+  };
+
   const handleUpdateStoreSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     const storeSettings: StoreSettings = {
@@ -285,42 +317,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
       promoSubtitle: promoST,
       bannerImages: bannerImgs
     };
-    await updateSettings(storeSettings);
-    const engineLabel =
-      dbMode === 'cloudflare'
-        ? 'Cloudflare Backend'
-        : dbMode === 'local'
-        ? 'Local Sandbox Storage'
-        : 'Firestore';
-    alert(`Corporate settings files synced successfully inside ${engineLabel}!`);
+    try {
+      await updateSettings(storeSettings);
+      const engineLabel =
+        effectiveCloudEngine === 'cloudflare-d1'
+          ? 'Cloudflare D1 (Live Cross-Device Sync)'
+          : effectiveCloudEngine === 'firestore'
+          ? 'Cloud Firestore (Live Cross-Device Sync)'
+          : 'Local Browser Storage (This Device Only)';
+      alert(`Store settings saved to ${engineLabel}!`);
+    } catch (err: any) {
+      alert(`Could not save store settings: ${err?.message || 'Please make sure you are signed in with Google (ogechukwublessing009@gmail.com).'}`);
+    }
   };
 
   const handleCreateCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!couponFormCode.trim() || !couponFormVal) return;
-    await addCoupon({
-      code: couponFormCode.trim().toUpperCase(),
-      discountType: 'percentage',
-      value: Number(couponFormVal),
-      minPurchase: 10000,
-      active: true
-    });
-    setCouponFormCode('');
-    setCouponFormVal(0);
+    try {
+      await addCoupon({
+        code: couponFormCode.trim().toUpperCase(),
+        discountType: 'percentage',
+        value: Number(couponFormVal),
+        minPurchase: 10000,
+        active: true
+      });
+      setCouponFormCode('');
+      setCouponFormVal(0);
+    } catch (err: any) {
+      alert(`Could not save coupon: ${err?.message || 'Please sign in with Google (ogechukwublessing009@gmail.com).'}`);
+    }
   };
 
   const handleCreateTestimonial = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!testFormName || !testFormContent) return;
-    await addTestimonial({
-      name: testFormName,
-      role: testFormRole || 'Blessed Customer',
-      content: testFormContent,
-      rating: 5
-    });
-    setTestFormName('');
-    setTestFormRole('');
-    setTestFormContent('');
+    try {
+      await addTestimonial({
+        name: testFormName,
+        role: testFormRole || 'Blessed Customer',
+        content: testFormContent,
+        rating: 5
+      });
+      setTestFormName('');
+      setTestFormRole('');
+      setTestFormContent('');
+    } catch (err: any) {
+      alert(`Could not save testimonial: ${err?.message || 'Please sign in with Google (ogechukwublessing009@gmail.com).'}`);
+    }
   };
 
   // Quick categories lookup
@@ -335,19 +379,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
           <span className="text-[10px] tracking-widest font-black uppercase text-amber-400 font-mono">Control Panel Dashboard</span>
           <h2 className="text-2xl font-black tracking-tight leading-none mt-1">Blessed Management Suite</h2>
           <p className="text-xs text-slate-400 mt-2">
-            Logged in as: <span className="text-white font-bold">{user?.email}</span> (
-            {dbMode === 'cloudflare'
-              ? 'Cloudflare Backend Administrator'
-              : dbMode === 'local'
-              ? 'Local Sandbox Administrator'
-              : 'Administrator status validated'}
+            Logged in as: <span className="text-white font-bold">{user?.email || userProfile?.email}</span> (
+            {effectiveCloudEngine === 'cloudflare-d1'
+              ? 'Cloudflare D1 Cross-Device Sync'
+              : effectiveCloudEngine === 'firestore'
+              ? 'Cloud Firestore Cross-Device Sync'
+              : 'Local Browser Only — Not Synced to Phone'}
             )
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {effectiveCloudEngine !== 'local' && (
+            <button
+              onClick={handleSyncLocalEdits}
+              disabled={syncingLocal}
+              className="px-4 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-all cursor-pointer disabled:opacity-60"
+              title="Uploads any edits previously saved in this browser's localStorage to the live cloud database so they appear on your phone"
+              id="sync-local-cloud-btn"
+            >
+              <Cloud className={`w-4 h-4 text-slate-950 ${syncingLocal ? 'animate-pulse' : ''}`} />
+              <span>{syncingLocal ? 'Syncing to Cloud...' : 'Push Local Edits to Cloud'}</span>
+            </button>
+          )}
           <button
             onClick={seedDatabase}
-            className="px-4 py-2.5 bg-gradient-to-tr from-amber-500 to-amber-300 text-blue-950 font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-transform"
+            className="px-4 py-2.5 bg-gradient-to-tr from-amber-500 to-amber-300 text-blue-950 font-black rounded-xl text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer"
             title="Populates active database tables with template catalog products"
             id="seed-database-btn"
           >
@@ -359,30 +415,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
 
       {dbMode === 'cloudflare' && (
         <div className={`p-5 rounded-2xl border flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 ${
-          darkMode ? 'bg-slate-900/90 border-orange-500/30' : 'bg-orange-50/70 border-orange-200'
+          effectiveCloudEngine === 'cloudflare-d1'
+            ? darkMode ? 'bg-slate-900/90 border-emerald-500/30' : 'bg-emerald-50/70 border-emerald-200'
+            : darkMode ? 'bg-slate-900/90 border-blue-500/30' : 'bg-blue-50/70 border-blue-200'
         }`}>
           <div className="flex items-start gap-3.5">
-            <div className="p-3 bg-orange-500/10 rounded-xl border border-orange-500/30 text-orange-500 shrink-0">
-              <Database className="w-5 h-5" />
+            <div className={`p-3 rounded-xl border shrink-0 ${
+              effectiveCloudEngine === 'cloudflare-d1'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-500'
+                : 'bg-blue-500/10 border-blue-500/30 text-blue-500'
+            }`}>
+              <Cloud className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase tracking-widest text-orange-500 font-mono">Cloudflare Backend</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[10px] font-black uppercase tracking-widest text-orange-500 font-mono">
+                  {effectiveCloudEngine === 'cloudflare-d1' ? 'Cloudflare D1 Backend' : 'Cross-Device Cloud Sync'}
+                </span>
                 <span className={`px-2 py-0.5 text-[9px] font-bold uppercase rounded-full ${
-                  cloudflareStatus.d1Connected
+                  effectiveCloudEngine === 'cloudflare-d1'
                     ? 'bg-emerald-500/20 text-emerald-500'
-                    : 'bg-amber-500/20 text-amber-500'
+                    : 'bg-blue-500/20 text-blue-500'
                 }`}>
-                  {cloudflareStatus.d1Connected ? 'API & Storage Ready' : 'D1 Binding Pending'}
+                  {effectiveCloudEngine === 'cloudflare-d1' ? 'Cloudflare D1 Active' : 'Cloud Firestore Active (Cross-Device)'}
                 </span>
               </div>
               <h4 className={`text-sm font-bold tracking-tight mt-0.5 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
-                Pages Functions (<code className="text-orange-500 font-mono text-xs">/api/*</code>) — Runtime: <code className="font-mono text-xs">{cloudflareStatus.runtime}</code>
+                {effectiveCloudEngine === 'cloudflare-d1'
+                  ? `Connected to Cloudflare D1 (${cloudflareStatus.runtime})`
+                  : 'Cloudflare D1 is not bound yet — automatically syncing live via Cloud Firestore'}
               </h4>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                {cloudflareStatus.d1Connected
-                  ? 'Connected to backend API endpoints (/api/bootstrap, /api/products, /api/orders, /api/payments/verify).'
-                  : 'Bind a Cloudflare D1 database named DB in Cloudflare Pages Settings -> Functions -> D1 database bindings (schema in cloudflare-d1-schema.sql).'}
+                {effectiveCloudEngine === 'cloudflare-d1'
+                  ? 'All products, orders, settings, and coupons sync in real time across your computer and phone.'
+                  : 'Every edit you save here syncs across your computer and phone via Cloud Firestore. If you previously made edits on this computer before cloud sync was active, click "Push Local Edits to Cloud" above.'}
               </p>
               {cloudflareStatus.error && (
                 <p className="text-xs text-amber-500 mt-1 font-mono">{cloudflareStatus.error}</p>
@@ -395,20 +461,69 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ darkMode, setTab }) => {
             className="px-4 py-2 bg-orange-500 hover:bg-orange-600 text-slate-950 font-bold rounded-xl text-xs uppercase tracking-wider flex items-center gap-1.5 active:scale-95 transition-all shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${cloudflareStatus.checking ? 'animate-spin' : ''}`} />
-            <span>{cloudflareStatus.checking ? 'Checking...' : 'Check API Status'}</span>
+            <span>{cloudflareStatus.checking ? 'Checking...' : 'Check D1 Status'}</span>
+          </button>
+        </div>
+      )}
+
+      {effectiveCloudEngine === 'firestore' && user && !user.emailVerified && (
+        <div className="p-4.5 bg-rose-500/10 border border-rose-500/30 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-rose-400">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h4 className="text-xs font-black uppercase tracking-wider">Google Sign-In Required for Cloud Saves</h4>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Your current email login is not verified for cloud database writes, so edits cannot save to Cloud Firestore yet. Sign in with Google (<span className="font-bold">ogechukwublessing009@gmail.com</span>) so changes sync to your phone.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => loginWithGoogle().catch((e) => alert(e?.message || 'Google Sign-In failed'))}
+            className="px-4 py-2 bg-white text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider shrink-0 cursor-pointer hover:bg-slate-100"
+          >
+            Continue with Google
+          </button>
+        </div>
+      )}
+
+      {effectiveCloudEngine !== 'local' && hasPendingLocalEdits && (
+        <div className="p-4.5 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-emerald-400">
+          <div className="flex items-start gap-3">
+            <Cloud className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h4 className="text-xs font-black uppercase tracking-wider">Unsynced Edits Found on This Computer</h4>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Earlier edits saved in this browser have not been uploaded to the cloud yet. Click the button to publish them so they appear on your phone.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={handleSyncLocalEdits}
+            disabled={syncingLocal}
+            className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            {syncingLocal ? 'Syncing...' : 'Push Local Edits to Cloud'}
           </button>
         </div>
       )}
 
       {dbMode === 'local' && (
-        <div className="p-4.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex items-start gap-3 text-amber-500">
-          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <h4 className="text-xs font-black uppercase tracking-wider">📦 Offline-Safe local Sandbox Mode Active</h4>
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              To satisfy your local development needs with zero cloud connection dependencies, Blessed is configured inside its offline local state engine. All catalog and settings modifications you execute will persist safely in your browser storage and will be immediately reflected in real-time across the storefront!
-            </p>
+        <div className="p-4.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-amber-500">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h4 className="text-xs font-black uppercase tracking-wider">Local Browser Only — Changes Do NOT Sync to Phone</h4>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                You are currently in Local Sandbox mode, which only saves changes inside this single browser. Switch to Cloud Sync to make edits appear on your phone and all customer devices.
+              </p>
+            </div>
           </div>
+          <button
+            onClick={() => setDbMode('cloudflare')}
+            className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-blue-950 font-black rounded-xl text-xs uppercase tracking-wider shrink-0 cursor-pointer"
+          >
+            Switch to Cloud Sync
+          </button>
         </div>
       )}
 

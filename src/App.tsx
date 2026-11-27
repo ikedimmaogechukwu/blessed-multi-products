@@ -20,7 +20,19 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 
 export default function App() {
-  const { products, settings, user, wishlist, cart } = useApp();
+  const {
+    products,
+    settings,
+    user,
+    wishlist,
+    cart,
+    dbMode,
+    setDbMode,
+    effectiveCloudEngine,
+    hasPendingLocalEdits,
+    syncLocalToCloud,
+    loginWithGoogle
+  } = useApp();
 
   // Navigation and Filtering State
   const [activeTab, setActiveTab] = useState<string>('home');
@@ -174,6 +186,52 @@ export default function App() {
         darkMode={darkMode}
         setDarkMode={setDarkMode}
       />
+
+      {/* Cross-device sync alert banner */}
+      {(dbMode === 'local' || (effectiveCloudEngine !== 'local' && hasPendingLocalEdits)) && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2.5 text-xs">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-amber-300 font-semibold text-center sm:text-left">
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>
+                {dbMode === 'local'
+                  ? 'Local Only mode is active on this browser — changes you make here will not appear on your phone.'
+                  : !user || !user.emailVerified
+                  ? 'You have edits saved on this browser that have not synced to your phone yet. Sign in with Google (ogechukwublessing009@gmail.com) to sync them.'
+                  : 'You have unsynced edits saved on this browser ready to push to the cloud.'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {dbMode === 'local' ? (
+                <button
+                  onClick={() => setDbMode('cloudflare')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-blue-950 font-black uppercase text-[10px] tracking-wider cursor-pointer"
+                >
+                  Enable Cloud Sync
+                </button>
+              ) : !user || !user.emailVerified ? (
+                <button
+                  onClick={() => {
+                    loginWithGoogle().catch((err) => {
+                      alert(err?.message || 'Sign-in failed');
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-950 font-black uppercase text-[10px] tracking-wider cursor-pointer"
+                >
+                  Sign In with Google & Sync
+                </button>
+              ) : (
+                <button
+                  onClick={() => syncLocalToCloud()}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black uppercase text-[10px] tracking-wider cursor-pointer"
+                >
+                  Sync Edits to Phone Now
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main viewport area */}
       <main className="flex-1 pb-16">

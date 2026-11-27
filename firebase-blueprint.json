@@ -84,6 +84,48 @@
         "bannerImages": { "type": "array" }
       },
       "required": ["whatsappNumber"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Discount coupon codes for checkout.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "discountType": { "type": "string", "enum": ["percentage", "fixed"] },
+        "value": { "type": "number" },
+        "minPurchase": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["code", "discountType", "value", "active"]
+    },
+    "Testimonial": {
+      "title": "Testimonial",
+      "description": "Customer testimonials displayed on the homepage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "content": { "type": "string" },
+        "rating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "role", "content", "rating", "createdAt"]
+    },
+    "ContactMessage": {
+      "title": "ContactMessage",
+      "description": "Support inquiries submitted via the Contact Us page.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "subject": { "type": "string" },
+        "message": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["Unread", "Read", "Resolved"] }
+      },
+      "required": ["id", "name", "email", "subject", "message", "createdAt", "status"]
     }
   },
   "firestore": {
@@ -106,6 +148,18 @@
     "/settings/global": {
       "schema": "Settings",
       "description": "Global store configs."
+    },
+    "/coupons/{couponCode}": {
+      "schema": "Coupon",
+      "description": "Discount coupons."
+    },
+    "/testimonials/{testimonialId}": {
+      "schema": "Testimonial",
+      "description": "Customer testimonials."
+    },
+    "/contacts/{contactId}": {
+      "schema": "ContactMessage",
+      "description": "Customer contact inquiries."
     }
   }
 }

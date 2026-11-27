@@ -1,7 +1,7 @@
 import express from 'express';
+import http from 'http';
 import fs from 'fs';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -45,6 +45,7 @@ function writeDevStore(store: LocalCloudflareStore) {
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   const PORT = 3000;
 
   // Middleware to parse incoming request payloads (allow base64 product uploads)
@@ -418,12 +419,33 @@ async function startServer() {
 
   // Support Vite integration in development mode
   if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddlewares: express.RequestHandler | null = null;
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+          },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddlewares = vite.middlewares;
+        console.log('[FAST-REFRESH] Mounted Vite development middleware.');
+      });
+
+    app.use(async (req, res, next) => {
+      try {
+        await viteReady;
+        if (viteMiddlewares) {
+          return viteMiddlewares(req, res, next);
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
-    console.log('[FAST-REFRESH] Mounted Vite development middleware.');
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -432,10 +454,13 @@ async function startServer() {
     });
   }
 
-  // Start the server listening on Port 3000
-  app.listen(PORT, '0.0.0.0', () => {
+  // Start the server listening on Port 3000 immediately
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[SERVER_START] Full-stack server running on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[SERVER_START] Fatal startup error:', err);
+  process.exit(1);
+});

@@ -7,6 +7,8 @@ import {
   sendPasswordResetEmail,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   User as FirebaseUser
 } from 'firebase/auth';
 import {
@@ -55,6 +57,8 @@ export interface AppContextType {
   contacts: ContactMessage[]; // Admin view
   dbMode: 'cloudflare' | 'local' | 'firebase';
   setDbMode: (mode: 'cloudflare' | 'local' | 'firebase') => void;
+  effectiveCloudEngine: 'cloudflare-d1' | 'firestore' | 'local';
+  hasPendingLocalEdits: boolean;
   cloudflareStatus: {
     runtime: string;
     d1Connected: boolean;
@@ -63,6 +67,7 @@ export interface AppContextType {
     error?: string;
   };
   checkCloudflareBackend: () => Promise<void>;
+  syncLocalToCloud: (options?: { silent?: boolean }) => Promise<void>;
   
   // Auth Functions
   loginWithEmail: (email: string, pass: string) => Promise<void>;
@@ -102,6 +107,50 @@ export interface AppContextType {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function sanitizeDocId(raw: string, fallback = 'item'): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+
+function detectPendingLocalEdits(): boolean {
+  try {
+    if (localStorage.getItem('blessed_cloud_synced_at')) {
+      return false;
+    }
+    const p = localStorage.getItem('blessed_local_products');
+    const s = localStorage.getItem('blessed_local_settings');
+    const c = localStorage.getItem('blessed_local_coupons');
+    const t = localStorage.getItem('blessed_local_testimonials');
+    if (p && p !== JSON.stringify(INITIAL_PRODUCTS)) return true;
+    if (s && s !== JSON.stringify(INITIAL_SETTINGS)) return true;
+    if (c && c !== JSON.stringify(INITIAL_COUPONS)) return true;
+    if (t && t !== JSON.stringify(INITIAL_TESTIMONIALS)) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // DB Mode preference (defaults to Cloudflare backend)
   const [dbMode, setDbModeState] = useState<'cloudflare' | 'local' | 'firebase'>(() => {
@@ -129,9 +178,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     checking: false,
   });
 
+  // Only treat Cloudflare D1 as cross-device active when running on Cloudflare Workers with DB bound.
+  // Otherwise, automatically use Cloud Firestore so desktop & phone always stay in sync.
+  const useCloudflareD1 =
+    dbMode === 'cloudflare' &&
+    cloudflareStatus.runtime === 'cloudflare-workers' &&
+    cloudflareStatus.d1Connected;
+  const useCloudFirestore = dbMode === 'firebase' || (dbMode === 'cloudflare' && !useCloudflareD1);
+  const effectiveCloudEngine: 'cloudflare-d1' | 'firestore' | 'local' =
+    dbMode === 'local' ? 'local' : useCloudflareD1 ? 'cloudflare-d1' : 'firestore';
+
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [hasPendingLocalEdits, setHasPendingLocalEdits] = useState<boolean>(() => detectPendingLocalEdits());
+  const autoSyncAttemptedRef = React.useRef(false);
 
   // --- LOCAL SANBOX DATA INITS ---
   const [products, setProducts] = useState<Product[]>(() => {
@@ -188,7 +249,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Auth Listener
   useEffect(() => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       const savedUser = localStorage.getItem('blessed_local_user');
       const savedProfile = localStorage.getItem('blessed_local_profile');
       if (savedUser && savedProfile) {
@@ -219,6 +280,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuthLoading(false);
       return;
     }
+
+    getRedirectResult(auth).catch((err) => {
+      console.warn('Google redirect sign-in notice:', err?.message);
+    });
 
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
@@ -274,7 +339,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     return unsubscribe;
-  }, [dbMode]);
+  }, [useCloudFirestore]);
 
   const checkCloudflareBackend = async () => {
     setCloudflareStatus((prev) => ({ ...prev, checking: true, error: undefined }));
@@ -319,7 +384,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           lastChecked: new Date().toLocaleTimeString(),
         });
 
-        if (data.d1Connected) {
+        if (data.runtime === 'cloudflare-workers' && data.d1Connected) {
           const remoteProducts = Array.isArray(data.products) ? data.products : [];
           if (remoteProducts.length === 0) {
             // Auto-seed Cloudflare D1 on first connection
@@ -367,9 +432,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [dbMode]);
 
-  // Sync Products in real-time
+  // Sync Products in real-time from Cloud Firestore
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     const pRef = collection(db, 'products');
     const unsubscribe = onSnapshot(pRef, 
       (snapshot) => {
@@ -379,86 +444,99 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             items.push({ id: d.id, ...d.data() } as Product);
           });
           setProducts(items);
-        } else {
+          localStorage.setItem('blessed_local_products', JSON.stringify(items));
+        } else if (!hasPendingLocalEdits) {
           setProducts(INITIAL_PRODUCTS);
         }
       }, 
       (err) => {
-        console.warn("Product Read permission: reading offline products.");
-        setProducts(INITIAL_PRODUCTS);
+        console.warn("Product Read permission: reading offline products.", err?.message);
+        if (!hasPendingLocalEdits) {
+          setProducts(INITIAL_PRODUCTS);
+        }
       }
     );
     return unsubscribe;
-  }, [dbMode]);
+  }, [useCloudFirestore, hasPendingLocalEdits]);
 
-  // Sync Settings in real-time
+  // Sync Settings in real-time from Cloud Firestore
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     const sRef = doc(db, 'settings', 'global');
     const unsubscribe = onSnapshot(sRef, 
       (d) => {
         if (d.exists()) {
-          setSettings(d.data() as StoreSettings);
-        } else {
+          const data = d.data() as StoreSettings;
+          setSettings(data);
+          localStorage.setItem('blessed_local_settings', JSON.stringify(data));
+        } else if (!hasPendingLocalEdits) {
           setSettings(INITIAL_SETTINGS);
         }
       },
-      (err) => {
-        setSettings(INITIAL_SETTINGS);
+      () => {
+        if (!hasPendingLocalEdits) {
+          setSettings(INITIAL_SETTINGS);
+        }
       }
     );
     return unsubscribe;
-  }, [dbMode]);
+  }, [useCloudFirestore, hasPendingLocalEdits]);
 
-  // Sync testimonials
+  // Sync testimonials from Cloud Firestore
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     const tRef = collection(db, 'testimonials');
     const unsubscribe = onSnapshot(tRef, 
       (snapshot) => {
         if (!snapshot.empty) {
           const list: Testimonial[] = [];
-          snapshot.forEach((doc) => {
-            list.push({ id: doc.id, ...doc.data() } as Testimonial);
+          snapshot.forEach((d) => {
+            list.push({ id: d.id, ...d.data() } as Testimonial);
           });
           setTestimonials(list);
-        } else {
+          localStorage.setItem('blessed_local_testimonials', JSON.stringify(list));
+        } else if (!hasPendingLocalEdits) {
           setTestimonials(INITIAL_TESTIMONIALS);
         }
       },
-      (err) => {
-        setTestimonials(INITIAL_TESTIMONIALS);
+      () => {
+        if (!hasPendingLocalEdits) {
+          setTestimonials(INITIAL_TESTIMONIALS);
+        }
       }
     );
     return unsubscribe;
-  }, [dbMode]);
+  }, [useCloudFirestore, hasPendingLocalEdits]);
 
-  // Sync coupons
+  // Sync coupons from Cloud Firestore
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     const cRef = collection(db, 'coupons');
     const unsubscribe = onSnapshot(cRef,
       (snapshot) => {
         if (!snapshot.empty) {
           const list: Coupon[] = [];
-          snapshot.forEach((doc) => {
-            list.push({ ...doc.data() } as Coupon);
+          snapshot.forEach((d) => {
+            list.push({ ...d.data() } as Coupon);
           });
           setCoupons(list);
-        } else {
+          localStorage.setItem('blessed_local_coupons', JSON.stringify(list));
+        } else if (!hasPendingLocalEdits) {
           setCoupons(INITIAL_COUPONS);
         }
       },
-      (err) => {
-        setCoupons(INITIAL_COUPONS);
+      () => {
+        if (!hasPendingLocalEdits) {
+          setCoupons(INITIAL_COUPONS);
+        }
       }
     );
     return unsubscribe;
-  }, [dbMode]);
+  }, [useCloudFirestore, hasPendingLocalEdits]);
 
-  // Sync Orders
+  // Sync Orders from Cloud Firestore
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     if (!user) {
       setOrders([]);
       return;
@@ -485,11 +563,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     return unsubscribe;
-  }, [user, userProfile, dbMode]);
+  }, [user, userProfile, useCloudFirestore]);
+
+  // Sync Wishlist for signed-in users
+  useEffect(() => {
+    if (!useCloudFirestore || !user) return;
+    const wRef = doc(db, 'wishlists', user.uid);
+    const unsubscribe = onSnapshot(wRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          if (Array.isArray(data.productIds)) {
+            setWishlist(data.productIds);
+          }
+        }
+      },
+      () => {}
+    );
+    return unsubscribe;
+  }, [user, useCloudFirestore]);
 
   // Sync Contacts for admin panel
   useEffect(() => {
-    if (dbMode !== 'firebase') return;
+    if (!useCloudFirestore) return;
     if (!userProfile?.isAdmin && user?.email?.toLowerCase() !== 'ogechukwublessing009@gmail.com') {
       setContacts([]);
       return;
@@ -509,11 +605,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     );
     return unsubscribe;
-  }, [user, userProfile, dbMode]);
+  }, [user, userProfile, useCloudFirestore]);
 
   // AUTH ACTIONS
   const loginWithEmail = async (email: string, pass: string) => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       const isDefaultAdmin = email.toLowerCase() === 'ogechukwublessing009@gmail.com' || pass === 'admin123';
       const mockUser = {
         uid: isDefaultAdmin ? 'mock-admin-uid-123' : `mock-user-${Date.now()}`,
@@ -540,12 +636,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       await signInWithEmailAndPassword(auth, email, pass);
     } catch (err: any) {
+      if (
+        (err.code === 'auth/invalid-credential' || err.code === 'auth/user-not-found' || err.code === 'auth/operation-not-allowed') &&
+        email.toLowerCase() === 'ogechukwublessing009@gmail.com'
+      ) {
+        throw new Error('Use "Continue with Google" below to sign in with ogechukwublessing009@gmail.com, or create an Email/Password account first.');
+      }
       throw new Error(err.message || 'Invalid login details.');
     }
   };
 
   const registerWithEmail = async (email: string, pass: string, name: string, phone?: string) => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       const isDefaultAdmin = email.toLowerCase() === 'ogechukwublessing009@gmail.com';
       const mockUser = {
         uid: `mock-user-${Date.now()}`,
@@ -587,7 +689,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetPassword = async (email: string) => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       alert(`A password reset request was dispatched to ${email}.`);
       return;
     }
@@ -599,7 +701,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const loginWithGoogle = async () => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       const mockUser = {
         uid: 'mock-admin-uid-123',
         email: 'ogechukwublessing009@gmail.com',
@@ -626,12 +728,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const provider = new GoogleAuthProvider();
       await signInWithPopup(auth, provider);
     } catch (err: any) {
+      if (err?.code === 'auth/popup-blocked' && typeof window !== 'undefined' && window.self === window.top) {
+        await signInWithRedirect(auth, new GoogleAuthProvider());
+        return;
+      }
+      if (err?.code === 'auth/unauthorized-domain') {
+        throw new Error(`Add "${window.location.hostname}" to Firebase Console -> Authentication -> Settings -> Authorized domains to enable Google Sign-In on this URL.`);
+      }
       throw new Error(err.message || 'Google Authentication cancelled.');
     }
   };
 
   const logout = async () => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       setUser(null);
       setUserProfile(null);
       localStorage.removeItem('blessed_local_user');
@@ -642,7 +751,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateProfileAddress = async (address: string) => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       if (!userProfile) return;
       const currentAddresses = userProfile.savedAddresses || [];
       if (!currentAddresses.includes(address)) {
@@ -673,7 +782,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateProfileDetails = async (fullName: string, phone: string) => {
-    if (dbMode !== 'firebase') {
+    if (!useCloudFirestore) {
       if (!userProfile) return;
       const updatedProfile = { ...userProfile, fullName, phone };
       setUserProfile(updatedProfile);
@@ -725,11 +834,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const toggleWishlist = (productId: string) => {
-    setWishlist((prev) =>
-      prev.includes(productId)
+    setWishlist((prev) => {
+      const next = prev.includes(productId)
         ? prev.filter(id => id !== productId)
-        : [...prev, productId]
-    );
+        : [...prev, productId];
+      if (useCloudFirestore && auth.currentUser) {
+        setDoc(doc(db, 'wishlists', auth.currentUser.uid), {
+          userId: auth.currentUser.uid,
+          productIds: next,
+          updatedAt: new Date().toISOString()
+        }).catch(err => console.warn('Wishlist cloud sync failed:', err));
+      }
+      return next;
+    });
   };
 
   const applyCoupon = (code: string): Coupon | null => {
@@ -747,7 +864,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updatedAt: new Date().toISOString()
     };
 
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updatedOrders = [newOrder, ...orders];
       setOrders(updatedOrders);
       localStorage.setItem('blessed_local_orders', JSON.stringify(updatedOrders));
@@ -766,7 +883,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setProducts(updatedProducts);
       localStorage.setItem('blessed_local_products', JSON.stringify(updatedProducts));
 
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch('/api/orders', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -815,11 +932,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const totalRating = updatedReviews.reduce((sum, rev) => sum + rev.rating, 0);
     const newAverage = parseFloat((totalRating / updatedReviews.length).toFixed(1));
 
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updatedProducts = products.map(p => p.id === productId ? { ...p, reviews: updatedReviews, rating: newAverage } : p);
       setProducts(updatedProducts);
       localStorage.setItem('blessed_local_products', JSON.stringify(updatedProducts));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/products/${encodeURIComponent(productId)}/reviews`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -839,72 +956,115 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const ensureFirestoreAdminWrite = () => {
+    const current = auth.currentUser;
+    if (!current) {
+      const msg = 'Please sign in with Google (ogechukwublessing009@gmail.com) so your changes save to the cloud and sync across your phone and computer.';
+      alert(msg);
+      throw new Error(msg);
+    }
+    if (current.email?.toLowerCase() !== 'ogechukwublessing009@gmail.com') {
+      const msg = `Signed in as ${current.email}. Only the administrator account (ogechukwublessing009@gmail.com) can save catalog or store changes.`;
+      alert(msg);
+      throw new Error(msg);
+    }
+    if (!current.emailVerified) {
+      const msg = 'Your account email is not verified for cloud database writes. Please sign out and sign in using "Continue with Google" with ogechukwublessing009@gmail.com.';
+      alert(msg);
+      throw new Error(msg);
+    }
+  };
+
   // ADMIN OPERATIONS
   const addProduct = async (productData: Omit<Product, 'id' | 'reviews' | 'rating'>) => {
-    const id = `prod-${productData.subcategory.toLowerCase().replace(/\s+/g, '-')}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const completeProduct: Product = {
+    const subSlug = sanitizeDocId(productData.subcategory.toLowerCase(), 'item');
+    const id = `prod-${subSlug}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const completeProduct: Product = stripUndefined({
       ...productData,
       id,
       rating: 4.5,
       reviews: []
-    };
+    });
 
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = [completeProduct, ...products];
       setProducts(updated);
       localStorage.setItem('blessed_local_products', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
-        await fetch('/api/products', {
+      if (dbMode === 'local') {
+        localStorage.removeItem('blessed_cloud_synced_at');
+        setHasPendingLocalEdits(true);
+      }
+      if (useCloudflareD1) {
+        const res = await fetch('/api/products', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(completeProduct),
-        }).catch(err => console.warn('Cloudflare addProduct failed:', err));
+        });
+        if (!res.ok) throw new Error('Failed to save product to Cloudflare D1');
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await setDoc(doc(db, 'products', id), completeProduct);
+      const updated = [completeProduct, ...products];
+      localStorage.setItem('blessed_local_products', JSON.stringify(updated));
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `products/${id}`);
     }
   };
 
   const editProduct = async (updatedProduct: Product) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
-      const updated = products.map(p => p.id === updatedProduct.id ? updatedProduct : p);
+    const cleanId = sanitizeDocId(updatedProduct.id, `prod-${Date.now()}`);
+    const cleanProduct = stripUndefined({ ...updatedProduct, id: cleanId });
+
+    if (!useCloudFirestore) {
+      const updated = products.map(p => p.id === cleanProduct.id ? cleanProduct : p);
       setProducts(updated);
       localStorage.setItem('blessed_local_products', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
-        await fetch(`/api/products/${encodeURIComponent(updatedProduct.id)}`, {
+      if (dbMode === 'local') {
+        localStorage.removeItem('blessed_cloud_synced_at');
+        setHasPendingLocalEdits(true);
+      }
+      if (useCloudflareD1) {
+        const res = await fetch(`/api/products/${encodeURIComponent(cleanProduct.id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatedProduct),
-        }).catch(err => console.warn('Cloudflare editProduct failed:', err));
+          body: JSON.stringify(cleanProduct),
+        });
+        if (!res.ok) throw new Error('Failed to update product in Cloudflare D1');
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
-      await setDoc(doc(db, 'products', updatedProduct.id), updatedProduct);
+      await setDoc(doc(db, 'products', cleanProduct.id), cleanProduct);
+      const updated = products.map(p => p.id === cleanProduct.id ? cleanProduct : p);
+      localStorage.setItem('blessed_local_products', JSON.stringify(updated));
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `products/${updatedProduct.id}`);
+      handleFirestoreError(error, OperationType.UPDATE, `products/${cleanProduct.id}`);
     }
   };
 
   const deleteProduct = async (productId: string) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = products.filter(p => p.id !== productId);
       setProducts(updated);
       localStorage.setItem('blessed_local_products', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
-        await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+      if (useCloudflareD1) {
+        const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, {
           method: 'DELETE',
-        }).catch(err => console.warn('Cloudflare deleteProduct failed:', err));
+        });
+        if (!res.ok) throw new Error('Failed to delete product in Cloudflare D1');
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await deleteDoc(doc(db, 'products', productId));
     } catch (error) {
@@ -913,20 +1073,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateOrderStatus = async (orderId: string, status: string) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = orders.map(o => o.id === orderId ? { ...o, orderStatus: status, updatedAt: new Date().toISOString() } : o);
       setOrders(updated);
       localStorage.setItem('blessed_local_orders', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ orderStatus: status }),
-        }).catch(err => console.warn('Cloudflare updateOrderStatus failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await updateDoc(doc(db, 'orders', orderId), {
         orderStatus: status,
@@ -938,20 +1099,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateOrderPaymentStatus = async (orderId: string, status: 'paid' | 'pending_confirmation' | 'unpaid') => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = orders.map(o => o.id === orderId ? { ...o, paymentStatus: status, updatedAt: new Date().toISOString() } : o);
       setOrders(updated);
       localStorage.setItem('blessed_local_orders', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ paymentStatus: status }),
-        }).catch(err => console.warn('Cloudflare updateOrderPaymentStatus failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await updateDoc(doc(db, 'orders', orderId), {
         paymentStatus: status,
@@ -963,22 +1125,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateSettings = async (newSettings: StoreSettings) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
-      setSettings(newSettings);
-      localStorage.setItem('blessed_local_settings', JSON.stringify(newSettings));
-      if (dbMode === 'cloudflare') {
-        await fetch('/api/settings', {
+    const cleanSettings = stripUndefined(newSettings);
+    if (!useCloudFirestore) {
+      setSettings(cleanSettings);
+      localStorage.setItem('blessed_local_settings', JSON.stringify(cleanSettings));
+      if (dbMode === 'local') {
+        localStorage.removeItem('blessed_cloud_synced_at');
+        setHasPendingLocalEdits(true);
+      }
+      if (useCloudflareD1) {
+        const res = await fetch('/api/settings', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newSettings),
-        }).catch(err => console.warn('Cloudflare updateSettings failed:', err));
+          body: JSON.stringify(cleanSettings),
+        });
+        if (!res.ok) throw new Error('Failed to update settings in Cloudflare D1');
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
-      await setDoc(doc(db, 'settings', 'global'), newSettings);
-      setSettings(newSettings);
+      await setDoc(doc(db, 'settings', 'global'), cleanSettings);
+      setSettings(cleanSettings);
+      localStorage.setItem('blessed_local_settings', JSON.stringify(cleanSettings));
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'settings/global');
     }
@@ -992,20 +1163,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdAt: new Date().toISOString()
     };
 
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = [item, ...testimonials];
       setTestimonials(updated);
       localStorage.setItem('blessed_local_testimonials', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch('/api/testimonials', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(item),
-        }).catch(err => console.warn('Cloudflare addTestimonial failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await setDoc(doc(db, 'testimonials', id), item);
     } catch (error) {
@@ -1014,18 +1186,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteTestimonial = async (id: string) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = testimonials.filter(t => t.id !== id);
       setTestimonials(updated);
       localStorage.setItem('blessed_local_testimonials', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/testimonials/${encodeURIComponent(id)}`, {
           method: 'DELETE',
-        }).catch(err => console.warn('Cloudflare deleteTestimonial failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await deleteDoc(doc(db, 'testimonials', id));
     } catch (error) {
@@ -1034,40 +1207,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addCoupon = async (c: Coupon) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
-      const updated = [c, ...coupons.filter(co => co.code.toUpperCase() !== c.code.toUpperCase())];
+    const cleanCode = sanitizeDocId(c.code.toUpperCase(), `COUPON-${Date.now()}`);
+    const cleanCoupon: Coupon = stripUndefined({ ...c, code: cleanCode });
+
+    if (!useCloudFirestore) {
+      const updated = [cleanCoupon, ...coupons.filter(co => co.code.toUpperCase() !== cleanCode)];
       setCoupons(updated);
       localStorage.setItem('blessed_local_coupons', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (dbMode === 'local') {
+        localStorage.removeItem('blessed_cloud_synced_at');
+        setHasPendingLocalEdits(true);
+      }
+      if (useCloudflareD1) {
         await fetch('/api/coupons', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(c),
-        }).catch(err => console.warn('Cloudflare addCoupon failed:', err));
+          body: JSON.stringify(cleanCoupon),
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
-      await setDoc(doc(db, 'coupons', c.code.toUpperCase()), c);
+      await setDoc(doc(db, 'coupons', cleanCode), cleanCoupon);
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `coupons/${c.code}`);
+      handleFirestoreError(error, OperationType.CREATE, `coupons/${cleanCode}`);
     }
   };
 
   const deleteCoupon = async (code: string) => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = coupons.filter(c => c.code.toUpperCase() !== code.toUpperCase());
       setCoupons(updated);
       localStorage.setItem('blessed_local_coupons', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/coupons/${encodeURIComponent(code)}`, {
           method: 'DELETE',
-        }).catch(err => console.warn('Cloudflare deleteCoupon failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await deleteDoc(doc(db, 'coupons', code.toUpperCase()));
     } catch (error) {
@@ -1084,11 +1267,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       status: 'Unread'
     };
 
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = [record, ...contacts];
       setContacts(updated);
       localStorage.setItem('blessed_local_contacts', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch('/api/contacts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1106,20 +1289,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateContactStatus = async (id: string, status: 'Unread' | 'Read' | 'Resolved') => {
-    if (dbMode === 'local' || dbMode === 'cloudflare') {
+    if (!useCloudFirestore) {
       const updated = contacts.map(c => c.id === id ? { ...c, status } : c);
       setContacts(updated);
       localStorage.setItem('blessed_local_contacts', JSON.stringify(updated));
-      if (dbMode === 'cloudflare') {
+      if (useCloudflareD1) {
         await fetch(`/api/contacts/${encodeURIComponent(id)}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ status }),
-        }).catch(err => console.warn('Cloudflare updateContactStatus failed:', err));
+        });
       }
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       await updateDoc(doc(db, 'contacts', id), { status });
     } catch (error) {
@@ -1127,8 +1311,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const syncLocalToCloud = async (options?: { silent?: boolean }) => {
+    const savedProducts = localStorage.getItem('blessed_local_products');
+    const savedSettings = localStorage.getItem('blessed_local_settings');
+    const savedCoupons = localStorage.getItem('blessed_local_coupons');
+    const savedTestimonials = localStorage.getItem('blessed_local_testimonials');
+
+    const localProducts: Product[] = savedProducts ? JSON.parse(savedProducts) : products;
+    const localSettings: StoreSettings = savedSettings ? JSON.parse(savedSettings) : settings;
+    const localCoupons: Coupon[] = savedCoupons ? JSON.parse(savedCoupons) : coupons;
+    const localTestimonials: Testimonial[] = savedTestimonials ? JSON.parse(savedTestimonials) : testimonials;
+
+    if (useCloudflareD1) {
+      const res = await fetch('/api/seed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          products: localProducts,
+          settings: localSettings,
+          coupons: localCoupons,
+          testimonials: localTestimonials,
+        }),
+      });
+      if (!res.ok) throw new Error('Failed syncing local edits to Cloudflare D1.');
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
+      setHasPendingLocalEdits(false);
+      if (!options?.silent) {
+        alert('All local edits synced to Cloudflare D1 and are now live on all devices!');
+      }
+      return;
+    }
+
+    ensureFirestoreAdminWrite();
+    try {
+      for (const p of localProducts) {
+        const cleanId = sanitizeDocId(p.id, `prod-${Date.now()}`);
+        await setDoc(doc(db, 'products', cleanId), stripUndefined({ ...p, id: cleanId }));
+      }
+      await setDoc(doc(db, 'settings', 'global'), stripUndefined(localSettings));
+      for (const t of localTestimonials) {
+        const cleanId = sanitizeDocId(t.id, `tst-${Date.now()}`);
+        await setDoc(doc(db, 'testimonials', cleanId), stripUndefined({ ...t, id: cleanId }));
+      }
+      for (const c of localCoupons) {
+        const cleanCode = sanitizeDocId(c.code.toUpperCase(), `COUPON-${Date.now()}`);
+        await setDoc(doc(db, 'coupons', cleanCode), stripUndefined({ ...c, code: cleanCode }));
+      }
+      localStorage.setItem('blessed_cloud_synced_at', new Date().toISOString());
+      setHasPendingLocalEdits(false);
+      if (!options?.silent) {
+        alert('All local edits synced to Cloud Firestore! Refresh your phone to see every update.');
+      }
+    } catch (error: any) {
+      console.error('Sync local to cloud failed:', error);
+      if (!options?.silent) {
+        alert(`Sync failed: ${error?.message || 'Please ensure you are signed in with ogechukwublessing009@gmail.com'}`);
+      }
+    }
+  };
+
+  // Auto-sync any pending desktop localStorage edits as soon as the verified admin signs in
+  useEffect(() => {
+    if (
+      useCloudFirestore &&
+      hasPendingLocalEdits &&
+      user &&
+      user.email?.toLowerCase() === 'ogechukwublessing009@gmail.com' &&
+      user.emailVerified &&
+      !autoSyncAttemptedRef.current
+    ) {
+      autoSyncAttemptedRef.current = true;
+      syncLocalToCloud({ silent: true }).catch((err) => {
+        console.warn('Auto-sync local edits deferred:', err?.message);
+      });
+    }
+  }, [useCloudFirestore, hasPendingLocalEdits, user]);
+
   const seedDatabase = async () => {
-    if (dbMode === 'cloudflare') {
+    if (useCloudflareD1) {
       try {
         const res = await fetch('/api/seed', {
           method: 'POST',
@@ -1174,6 +1434,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    ensureFirestoreAdminWrite();
     try {
       console.log("Seeding Database collections...");
       for (const p of INITIAL_PRODUCTS) {
@@ -1190,7 +1451,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       alert("Cloud database seeded successfully!");
     } catch (error) {
       console.error("Database seeding encountered error:", error);
-      alert("Cloud Database seeding failed. Check console error for more parameters.");
+      alert("Cloud Database seeding failed. Ensure you are signed in with ogechukwublessing009@gmail.com.");
     }
   };
 
@@ -1209,8 +1470,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       contacts,
       dbMode,
       setDbMode,
+      effectiveCloudEngine,
+      hasPendingLocalEdits,
       cloudflareStatus,
       checkCloudflareBackend,
+      syncLocalToCloud,
       loginWithEmail,
       registerWithEmail,
       resetPassword,

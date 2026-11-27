@@ -36,7 +36,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   darkMode,
   setDarkMode
 }) => {
-  const { userProfile, logout, cart, wishlist, dbMode, setDbMode } = useApp();
+  const { userProfile, logout, cart, wishlist, dbMode, setDbMode, effectiveCloudEngine } = useApp();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
 
@@ -70,32 +70,32 @@ export const Navbar: React.FC<NavbarProps> = ({
           <Sparkles className="w-3.5 h-3.5 animate-pulse" />
         </div>
         <div className="flex items-center gap-2 shrink-0 justify-center w-full sm:w-auto">
-          <span className="text-[10px] text-slate-300 normal-case">Database Engine:</span>
+          <span className="text-[10px] text-slate-300 normal-case">Sync Status:</span>
           <button
             onClick={() => {
               const nextMode =
                 dbMode === 'cloudflare'
-                  ? 'local'
-                  : dbMode === 'local'
                   ? 'firebase'
+                  : dbMode === 'firebase'
+                  ? 'local'
                   : 'cloudflare';
               setDbMode(nextMode);
             }}
             className={`px-2.5 py-0.5 rounded text-[10px] uppercase font-black font-mono transition-all flex items-center gap-1 cursor-pointer select-none border ${
-              dbMode === 'cloudflare'
+              effectiveCloudEngine === 'cloudflare-d1'
                 ? 'bg-orange-500/10 text-orange-400 border-orange-500/35 hover:bg-orange-500/20'
-                : dbMode === 'local'
-                ? 'bg-amber-500/10 text-amber-400 border-amber-500/35 hover:bg-amber-500/20'
-                : 'bg-blue-600/10 text-blue-400 border-blue-500/35 hover:bg-blue-600/20'
+                : effectiveCloudEngine === 'firestore'
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/35 hover:bg-emerald-500/20'
+                : 'bg-amber-500/10 text-amber-400 border-amber-500/35 hover:bg-amber-500/20'
             }`}
-            title="Click to toggle Storage and Auth backend (Cloudflare / Local / Firestore)"
+            title="Click to toggle Storage backend (Cloudflare D1 / Cloud Sync / Local Only)"
           >
             <span>
-              {dbMode === 'cloudflare'
-                ? '⚡ Cloudflare Backend'
-                : dbMode === 'local'
-                ? '📦 Local Sandbox'
-                : '☁️ Cloud Firestore'}
+              {effectiveCloudEngine === 'cloudflare-d1'
+                ? '⚡ Cloudflare D1'
+                : effectiveCloudEngine === 'firestore'
+                ? '☁️ Cloud Sync'
+                : '📦 Local Only'}
             </span>
           </button>
         </div>
